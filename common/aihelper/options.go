@@ -35,6 +35,11 @@ func (RAGOptions) ModelType() string {
 	return ModelTypeRAG
 }
 
+// KbID 返回知识库 ID，供外部注册 RAG 模型时使用。
+func (o RAGOptions) KbID() string {
+	return o.kbID
+}
+
 type MCPOptions struct {
 	Username string
 }

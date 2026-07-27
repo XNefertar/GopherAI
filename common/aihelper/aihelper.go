@@ -3,16 +3,27 @@ package aihelper
 import (
 	"container/list"
 	"context"
-	"log"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"GopherAI/common/rabbitmq"
-	"GopherAI/dao/message"
 	"GopherAI/model"
 	"GopherAI/utils"
 )
+
+// —— 持久化策略回调类型 ——
+// 通过依赖反转将消息落库的具体实现（RabbitMQ / MySQL）从 common/aihelper 剥离到上层注入。
+
+// PersistFunc 单条消息持久化回调（替代原有的 saveFunc）。
+// 传入消息、传出持久化后的消息（可能包含 DB 自增 ID 等）。
+type PersistFunc func(msg *model.Message) (*model.Message, error)
+
+// HydrateFunc 从持久化存储按会话 ID 加载历史消息。
+type HydrateFunc func(ctx context.Context, sessionID string) ([]model.Message, error)
+
+// FlushFunc 批量将未落库的消息直接写入持久化存储。
+type FlushFunc func(ctx context.Context, messages []*model.Message) error
 
 // AIHelper AI助手结构体，包含消息历史和AI模型
 type AIHelper struct {
@@ -20,10 +31,12 @@ type AIHelper struct {
 	messages []*model.Message
 	mu       sync.RWMutex
 	//一个会话绑定一个AIHelper
-	SessionID string
-	UserName  string // 所属用户，供 LRU 淘汰时从 manager 两级 map 摘离
-	saveFunc  func(*model.Message) (*model.Message, error)
-	hydrated  bool // 标记历史是否已从 DB 惰性加载，避免重复加载
+	SessionID   string
+	UserName    string // 所属用户，供 LRU 淘汰时从 manager 两级 map 摘离
+	saveFunc    PersistFunc
+	hydrateFunc HydrateFunc // 惰性加载回调，替代直接依赖 dao/message
+	flushFunc   FlushFunc   // 批量落库回调，替代直接依赖 dao/message
+	hydrated    bool         // 标记历史是否已从 DB 惰性加载，避免重复加载
 
 	// —— 以下字段为 Phase 2 容量治理引入 ——
 	lastAccess int64         // 最近访问时间（unix nano，原子读写），用于空闲 TTL 回收
@@ -31,18 +44,17 @@ type AIHelper struct {
 	lruElem    *list.Element // 在 AIHelperManager.lru 中的占位，用于 O(1) LRU 移动/淘汰
 }
 
-// NewAIHelper 创建新的AIHelper实例
-func NewAIHelper(aiModel AIModel, SessionID string) *AIHelper {
+// NewAIHelper 创建新的AIHelper实例。
+// 三个持久化回调由上层（app.go）注入，common/aihelper 不再直接依赖 rabbitmq 和 dao/message。
+func NewAIHelper(aiModel AIModel, sessionID string, saveFunc PersistFunc, hydrateFunc HydrateFunc, flushFunc FlushFunc) *AIHelper {
 	return &AIHelper{
-		model:    aiModel,
-		messages: make([]*model.Message, 0),
-		//异步推送到消息队列中
-		saveFunc: func(msg *model.Message) (*model.Message, error) {
-			data := rabbitmq.GenerateMessageMQParam(msg.SessionID, msg.Content, msg.UserName, msg.IsUser)
-			err := rabbitmq.RMQMessage.Publish(data)
-			return msg, err
-		},
-		SessionID: SessionID,
+		model:       aiModel,
+		messages:    make([]*model.Message, 0),
+		persisted:   make([]bool, 0),
+		saveFunc:    saveFunc,
+		hydrateFunc: hydrateFunc,
+		flushFunc:   flushFunc,
+		SessionID:   sessionID,
 	}
 }
 
@@ -153,6 +165,7 @@ func (a *AIHelper) SwitchModel(newModel AIModel) {
 //   - 使用 hydrated 标记 + double-check，保证并发下只加载一次。
 //   - 本方法在 AIHelperManager 的锁之外调用，因此只操作本 helper 自身的 mu，不持有 manager 锁，
 //     避免 DB 查询阻塞其他会话的并发创建。
+//   - 实际加载逻辑由 hydrateFunc 回调执行，由上层注入（app.go），common/aihelper 不直接依赖 dao/message。
 func (a *AIHelper) Hydrate(ctx context.Context) error {
 	a.mu.Lock()
 	if a.hydrated {
@@ -161,7 +174,10 @@ func (a *AIHelper) Hydrate(ctx context.Context) error {
 	}
 	a.mu.Unlock()
 
-	msgs, err := message.GetMessagesBySessionID(ctx, a.SessionID)
+	if a.hydrateFunc == nil {
+		return fmt.Errorf("hydrateFunc not set for session=%s", a.SessionID)
+	}
+	msgs, err := a.hydrateFunc(ctx, a.SessionID)
 	if err != nil {
 		return err
 	}
@@ -197,6 +213,7 @@ func (a *AIHelper) idleFor(now time.Time) time.Duration {
 //   - 仅在淘汰/停机兜底时调用，作为 MQ 异步落库的安全网，确保上下文不丢。
 //   - 只写 persisted=false 的项，且写前即标记为 true，避免与 MQ 消费者重复落库。
 //   - 在 manager 中于锁外调用，避免持锁写 DB 阻塞其他会话。
+//   - 实际写库逻辑由 flushFunc 回调执行，由上层注入（app.go），common/aihelper 不直接依赖 dao/message。
 func (a *AIHelper) Flush(ctx context.Context) error {
 	a.mu.Lock()
 	var batch []*model.Message
@@ -208,15 +225,13 @@ func (a *AIHelper) Flush(ctx context.Context) error {
 	}
 	a.mu.Unlock()
 
-	for _, m := range batch {
-		if m.CreatedAt.IsZero() {
-			m.CreatedAt = time.Now()
-		}
-		if _, err := message.CreateMessage(ctx, m); err != nil {
-			log.Printf("[aihelper] flush session=%s failed: %v", a.SessionID, err)
-		}
+	if len(batch) == 0 {
+		return nil
 	}
-	return nil
+	if a.flushFunc == nil {
+		return fmt.Errorf("flushFunc not set for session=%s", a.SessionID)
+	}
+	return a.flushFunc(ctx, batch)
 }
 
 // MarkPersisted 由 MQ 消费者落库成功后回灌：将最早一条未落库消息标记为已落库。
