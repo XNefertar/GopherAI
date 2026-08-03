@@ -214,12 +214,15 @@ func (a *AIHelper) idleFor(now time.Time) time.Duration {
 //   - 只写 persisted=false 的项，且写前即标记为 true，避免与 MQ 消费者重复落库。
 //   - 在 manager 中于锁外调用，避免持锁写 DB 阻塞其他会话。
 //   - 实际写库逻辑由 flushFunc 回调执行，由上层注入（app.go），common/aihelper 不直接依赖 dao/message。
+//   - 若 flushFunc 返回错误，回退整批 persisted 标记，确保下次 Flush 或 MQ 消费者可重试写入。
 func (a *AIHelper) Flush(ctx context.Context) error {
 	a.mu.Lock()
 	var batch []*model.Message
+	var indices []int // 记录被标记为 persisted 的消息索引，失败时回退
 	for i := range a.messages {
 		if !a.persisted[i] {
 			batch = append(batch, a.messages[i])
+			indices = append(indices, i)
 			a.persisted[i] = true
 		}
 	}
@@ -231,7 +234,18 @@ func (a *AIHelper) Flush(ctx context.Context) error {
 	if a.flushFunc == nil {
 		return fmt.Errorf("flushFunc not set for session=%s", a.SessionID)
 	}
-	return a.flushFunc(ctx, batch)
+	if err := a.flushFunc(ctx, batch); err != nil {
+		// 写库失败，回退 persisted 标记，下次 Flush 或 MQ 消费者重试。
+		// 注意：已通过 MQ 落库的消息会被 MarkPersisted 重新标记为 true，
+		// 所以短暂回退不会导致已落库消息被 MQ 消费者重复写入。
+		a.mu.Lock()
+		for _, idx := range indices {
+			a.persisted[idx] = false
+		}
+		a.mu.Unlock()
+		return fmt.Errorf("flush session=%s: %w", a.SessionID, err)
+	}
+	return nil
 }
 
 // MarkPersisted 由 MQ 消费者落库成功后回灌：将最早一条未落库消息标记为已落库。

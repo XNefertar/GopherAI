@@ -205,15 +205,22 @@ func makeHydrateFunc() aihelper.HydrateFunc {
 
 // makeFlushFunc 构造批量消息兜底落库回调（直接写 MySQL，不经过 MQ）。
 // 用于淘汰/停机场景下把内存中尚未被 MQ 消费者写入的消息直接持久化。
+//
+// 容错策略：逐条写入，单条失败不中断整批，确保每条消息都有机会落库。
+// 全部尝试完毕后再汇总所有错误返回，避免因中间某条失败导致后续消息被永久跳过。
 func makeFlushFunc() aihelper.FlushFunc {
 	return func(ctx context.Context, messages []*model.Message) error {
-		for _, m := range messages {
+		var errs []error
+		for i, m := range messages {
 			if m.CreatedAt.IsZero() {
 				m.CreatedAt = time.Now()
 			}
 			if _, err := message.CreateMessage(ctx, m); err != nil {
-				return fmt.Errorf("flush message failed: %w", err)
+				errs = append(errs, fmt.Errorf("message[%d/%d] session=%s: %w", i+1, len(messages), m.SessionID, err))
 			}
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("flush %d/%d messages failed: %v", len(errs), len(messages), errs)
 		}
 		return nil
 	}
