@@ -1,8 +1,6 @@
-package aihelper
+package router
 
 import (
-	appconfig "GopherAI/config"
-	"GopherAI/dao/session"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +8,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"GopherAI/common/aihelper"
+	appconfig "GopherAI/config"
+	"GopherAI/dao/session"
 
 	"github.com/cloudwego/eino-ext/components/model/ollama"
 	"github.com/cloudwego/eino-ext/components/model/openai"
@@ -117,17 +119,7 @@ type LLMClassifierRouter struct {
 
 	// 统计指标（用于可观测性）
 	mu    sync.RWMutex
-	stats RouterStats
-}
-
-// RouterStats 路由器运行统计。
-type RouterStats struct {
-	EmbeddingHit   int64 // L1 Embedding 命中次数（高置信度直接路由）
-	EmbeddingMiss  int64 // L1 Embedding 未命中次数（透传到 L2）
-	LLMClassified  int64 // L2 LLM 成功分类次数
-	LLMFallback    int64 // L2 LLM 失败/超时降级次数
-	KeywordShortcut int64 // 关键词短路次数
-	LowConfidence  int64 // 低置信度回退次数
+	stats aihelper.RouterStats
 }
 
 // NewLLMClassifierRouter 构造三层渐进式混合路由器。
@@ -207,7 +199,7 @@ func newClassifierOpenAI(ctx context.Context) (model.ToolCallingChatModel, error
 }
 
 // Route 执行三层渐进式路由：L1 Embedding → L2 LLM → L3 规则。
-func (r *LLMClassifierRouter) Route(ctx context.Context, userName, sessionID, question string, stream bool) (RouteDecision, error) {
+func (r *LLMClassifierRouter) Route(ctx context.Context, userName, sessionID, question string, stream bool) (aihelper.RouteDecision, error) {
 	q := strings.TrimSpace(question)
 	start := time.Now()
 	defer func() {
@@ -326,27 +318,27 @@ func parseClassification(raw string) (*IntentClassification, error) {
 func (r *LLMClassifierRouter) routeByEmbeddingMatch(
 	ctx context.Context, userName, sessionID, question string,
 	match *EmbeddingMatchResult,
-) (RouteDecision, error) {
+) (aihelper.RouteDecision, error) {
 	sessionObj, err := session.GetSessionByID(ctx, sessionID)
 	if err != nil {
-		return RouteDecision{}, err
+		return aihelper.RouteDecision{}, err
 	}
 
 	switch match.Intent {
 	case IntentTool:
-		opts, err := buildOptionsForType(ModelTypeMCP, userName, sessionObj.ActiveKBID)
+		opts, err := buildOptionsForType(aihelper.ModelTypeMCP, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
-				ModelType: ModelTypeMCP,
+			return aihelper.RouteDecision{
+				ModelType: aihelper.ModelTypeMCP,
 				Reason:    fmt.Sprintf("l1_emb:tool(%.3f,Δ%.3f)", match.Score, match.Margin),
 				Options:   opts,
 			}, nil
 		}
 	case IntentKnowledge:
-		opts, err := buildOptionsForType(ModelTypeRAG, userName, sessionObj.ActiveKBID)
+		opts, err := buildOptionsForType(aihelper.ModelTypeRAG, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
-				ModelType: ModelTypeRAG,
+			return aihelper.RouteDecision{
+				ModelType: aihelper.ModelTypeRAG,
 				Reason:    fmt.Sprintf("l1_emb:knowledge(%.3f,Δ%.3f)", match.Score, match.Margin),
 				Options:   opts,
 			}, nil
@@ -354,7 +346,7 @@ func (r *LLMClassifierRouter) routeByEmbeddingMatch(
 	case IntentReasoning:
 		opts, err := buildOptionsForType(r.fallback.DefaultModelType, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
+			return aihelper.RouteDecision{
 				ModelType: r.fallback.DefaultModelType,
 				Reason:    fmt.Sprintf("l1_emb:reasoning(%.3f,Δ%.3f)", match.Score, match.Margin),
 				Options:   opts,
@@ -362,10 +354,10 @@ func (r *LLMClassifierRouter) routeByEmbeddingMatch(
 		}
 	case IntentChat:
 		if appconfig.GetConfig().Model.OllamaModelName != "" {
-			opts, err := buildOptionsForType(ModelTypeOllama, userName, sessionObj.ActiveKBID)
+			opts, err := buildOptionsForType(aihelper.ModelTypeOllama, userName, sessionObj.ActiveKBID)
 			if err == nil {
-				return RouteDecision{
-					ModelType: ModelTypeOllama,
+				return aihelper.RouteDecision{
+					ModelType: aihelper.ModelTypeOllama,
 					Reason:    fmt.Sprintf("l1_emb:chat→local(%.3f,Δ%.3f)", match.Score, match.Margin),
 					Options:   opts,
 				}, nil
@@ -373,7 +365,7 @@ func (r *LLMClassifierRouter) routeByEmbeddingMatch(
 		}
 		opts, err := buildOptionsForType(r.fallback.CheapModelType, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
+			return aihelper.RouteDecision{
 				ModelType: r.fallback.CheapModelType,
 				Reason:    fmt.Sprintf("l1_emb:chat(%.3f,Δ%.3f)", match.Score, match.Margin),
 				Options:   opts,
@@ -389,18 +381,18 @@ func (r *LLMClassifierRouter) routeByEmbeddingMatch(
 func (r *LLMClassifierRouter) routeByIntent(
 	ctx context.Context, userName, sessionID, question string, stream bool,
 	c *IntentClassification,
-) (RouteDecision, error) {
+) (aihelper.RouteDecision, error) {
 	sessionObj, err := session.GetSessionByID(ctx, sessionID)
 	if err != nil {
-		return RouteDecision{}, err
+		return aihelper.RouteDecision{}, err
 	}
 
 	switch c.Intent {
 	case IntentTool:
-		opts, err := buildOptionsForType(ModelTypeMCP, userName, sessionObj.ActiveKBID)
+		opts, err := buildOptionsForType(aihelper.ModelTypeMCP, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
-				ModelType: ModelTypeMCP,
+			return aihelper.RouteDecision{
+				ModelType: aihelper.ModelTypeMCP,
 				Reason:    fmt.Sprintf("llm:tool(%.2f)", c.Confidence),
 				Options:   opts,
 			}, nil
@@ -408,10 +400,10 @@ func (r *LLMClassifierRouter) routeByIntent(
 		log.Printf("[router] MCP options build failed, fallback to default: %v", err)
 
 	case IntentKnowledge:
-		opts, err := buildOptionsForType(ModelTypeRAG, userName, sessionObj.ActiveKBID)
+		opts, err := buildOptionsForType(aihelper.ModelTypeRAG, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
-				ModelType: ModelTypeRAG,
+			return aihelper.RouteDecision{
+				ModelType: aihelper.ModelTypeRAG,
 				Reason:    fmt.Sprintf("llm:knowledge(%.2f)", c.Confidence),
 				Options:   opts,
 			}, nil
@@ -421,7 +413,7 @@ func (r *LLMClassifierRouter) routeByIntent(
 	case IntentReasoning:
 		opts, err := buildOptionsForType(r.fallback.DefaultModelType, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
+			return aihelper.RouteDecision{
 				ModelType: r.fallback.DefaultModelType,
 				Reason:    fmt.Sprintf("llm:reasoning(%.2f)", c.Confidence),
 				Options:   opts,
@@ -431,10 +423,10 @@ func (r *LLMClassifierRouter) routeByIntent(
 	case IntentChat:
 		// 优先走 Ollama 本地免费模型
 		if appconfig.GetConfig().Model.OllamaModelName != "" {
-			opts, err := buildOptionsForType(ModelTypeOllama, userName, sessionObj.ActiveKBID)
+			opts, err := buildOptionsForType(aihelper.ModelTypeOllama, userName, sessionObj.ActiveKBID)
 			if err == nil {
-				return RouteDecision{
-					ModelType: ModelTypeOllama,
+				return aihelper.RouteDecision{
+					ModelType: aihelper.ModelTypeOllama,
 					Reason:    fmt.Sprintf("llm:chat→local(%.2f)", c.Confidence),
 					Options:   opts,
 				}, nil
@@ -442,7 +434,7 @@ func (r *LLMClassifierRouter) routeByIntent(
 		}
 		opts, err := buildOptionsForType(r.fallback.CheapModelType, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
+			return aihelper.RouteDecision{
 				ModelType: r.fallback.CheapModelType,
 				Reason:    fmt.Sprintf("llm:chat(%.2f)", c.Confidence),
 				Options:   opts,
@@ -453,9 +445,9 @@ func (r *LLMClassifierRouter) routeByIntent(
 	// 兜底
 	opts, err := buildOptionsForType(r.fallback.DefaultModelType, userName, sessionObj.ActiveKBID)
 	if err != nil {
-		return RouteDecision{}, err
+		return aihelper.RouteDecision{}, err
 	}
-	return RouteDecision{
+	return aihelper.RouteDecision{
 		ModelType: r.fallback.DefaultModelType,
 		Reason:    fmt.Sprintf("llm:fallback_default(%s,%.2f)", c.Intent, c.Confidence),
 		Options:   opts,
@@ -490,22 +482,22 @@ func (r *RuleBasedRouter) isTrivialShortcut(q string) bool {
 // routeTrivial 处理确认是闲聊的请求（直接走低成本模型）。
 func (r *LLMClassifierRouter) routeTrivial(
 	ctx context.Context, userName, sessionID, question string, stream bool,
-) (RouteDecision, error) {
+) (aihelper.RouteDecision, error) {
 	r.mu.Lock()
 	r.stats.KeywordShortcut++
 	r.mu.Unlock()
 
 	sessionObj, err := session.GetSessionByID(ctx, sessionID)
 	if err != nil {
-		return RouteDecision{}, err
+		return aihelper.RouteDecision{}, err
 	}
 
 	// 优先 Ollama 本地模型
 	if appconfig.GetConfig().Model.OllamaModelName != "" {
-		opts, err := buildOptionsForType(ModelTypeOllama, userName, sessionObj.ActiveKBID)
+		opts, err := buildOptionsForType(aihelper.ModelTypeOllama, userName, sessionObj.ActiveKBID)
 		if err == nil {
-			return RouteDecision{
-				ModelType: ModelTypeOllama,
+			return aihelper.RouteDecision{
+				ModelType: aihelper.ModelTypeOllama,
 				Reason:    "shortcut:trivial→local",
 				Options:   opts,
 			}, nil
@@ -513,9 +505,9 @@ func (r *LLMClassifierRouter) routeTrivial(
 	}
 	opts, err := buildOptionsForType(r.fallback.CheapModelType, userName, sessionObj.ActiveKBID)
 	if err != nil {
-		return RouteDecision{}, err
+		return aihelper.RouteDecision{}, err
 	}
-	return RouteDecision{
+	return aihelper.RouteDecision{
 		ModelType: r.fallback.CheapModelType,
 		Reason:    "shortcut:trivial",
 		Options:   opts,
@@ -527,7 +519,7 @@ func (r *LLMClassifierRouter) routeTrivial(
 // ============================================================
 
 // Stats 返回路由器的运行统计。
-func (r *LLMClassifierRouter) Stats() RouterStats {
+func (r *LLMClassifierRouter) Stats() aihelper.RouterStats {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.stats

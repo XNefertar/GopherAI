@@ -15,7 +15,12 @@ import (
 	"GopherAI/common/rabbitmq"
 	"GopherAI/common/redis"
 	appconfig "GopherAI/config"
+	"GopherAI/dao/message"
+	"GopherAI/model"
 	"GopherAI/router"
+	mcpservice "GopherAI/service/mcp"
+	ragservice "GopherAI/service/rag"
+	routerpkg "GopherAI/service/router"
 )
 
 // shutdownTimeout 是优雅停机各阶段的总超时上限。
@@ -53,7 +58,18 @@ func (a *App) Run() error {
 	redis.Init()
 	rabbitmq.InitRabbitMQ()
 
-	// 1.5 会话缓存容量治理接线：
+	// 1.5 将持久化回调注入 AI 模型工厂，并注册所有模型类型：
+	//     - 依赖反转：common/aihelper 不再直接依赖 dao/message 和 common/rabbitmq。
+	//     - 模型注册外部化：工厂不再硬编码模型类型，由 app.go 统一装配。
+	factory := aihelper.GetGlobalFactory()
+	factory.SetPersistFuncs(
+		makeSaveFunc(),
+		makeHydrateFunc(),
+		makeFlushFunc(),
+	)
+	registerModels(factory)
+
+	// 1.6 会话缓存容量治理接线：
 	//   - 把 MQ 落库成功的回灌通道接到 manager，让淘汰前的 Flush 精确判断已落库消息，避免重复写；
 	//   - 启动后台空闲回收 sweeper（按 idleTimeout 淘汰长时间无访问的会话）。
 	rabbitmq.OnMessagePersisted = func(userName, sessionID string) {
@@ -61,8 +77,11 @@ func (a *App) Run() error {
 	}
 	aihelper.GetGlobalManager().Start()
 
-	// 1.6 主动初始化全局混合路由器（LLM 语义分类器），
-	//     提前创建分类器 LLM 客户端并在启动日志中暴露创建结果。
+	// 1.6 注入路由器构造函数（避免 common/aihelper 直接 import service/router 造成循环依赖），
+	//     并主动初始化全局混合路由器（LLM 语义分类器）。
+	aihelper.SetRouterConstructor(func(ctx context.Context) aihelper.HybridRouter {
+		return routerpkg.NewLLMClassifierRouter(ctx)
+	})
 	aihelper.InitGlobalRouter(context.Background())
 
 	// 2. 启动 HTTP 服务（在 goroutine 中运行，便于主协程阻塞等待信号）
@@ -123,4 +142,86 @@ func (a *App) Shutdown() error {
 
 	log.Println("[app] shutdown complete")
 	return nil
+}
+
+// —— 模型注册 ——
+// 将原来硬编码在工厂内部的模型注册收敛到 app 装配层，实现依赖外部化。
+
+func registerModels(factory *aihelper.AIModelFactory) {
+	// OpenAI/兼容接口聊天模型
+	factory.RegisterModel(aihelper.ModelTypeOpenAI, func(ctx context.Context, opts aihelper.CreateOptions) (aihelper.AIModel, error) {
+		return aihelper.NewOpenAIModel(ctx, opts)
+	})
+	// RAG 检索增强生成模型（实现位于 service/rag）
+	factory.RegisterModel(aihelper.ModelTypeRAG, func(ctx context.Context, opts aihelper.CreateOptions) (aihelper.AIModel, error) {
+		ragOpts, ok := opts.(aihelper.RAGOptions)
+		if !ok {
+			return nil, fmt.Errorf("RAG model expected RAGOptions")
+		}
+		return ragservice.NewRAGModel(ctx, ragOpts.Username, ragOpts.KbID())
+	})
+	// MCP 工具调用模型（实现位于 service/mcp）
+	factory.RegisterModel(aihelper.ModelTypeMCP, func(ctx context.Context, opts aihelper.CreateOptions) (aihelper.AIModel, error) {
+		mcpOpts, ok := opts.(aihelper.MCPOptions)
+		if !ok {
+			return nil, fmt.Errorf("MCP model expected MCPOptions")
+		}
+		return mcpservice.NewMCPModel(ctx, mcpOpts.Username)
+	})
+	// Ollama 本地模型
+	factory.RegisterModel(aihelper.ModelTypeOllama, func(ctx context.Context, opts aihelper.CreateOptions) (aihelper.AIModel, error) {
+		ollamaOpts, ok := opts.(aihelper.OllamaOptions)
+		if !ok {
+			return nil, fmt.Errorf("Ollama model expected OllamaOptions")
+		}
+		if ollamaOpts.BaseURL == "" || ollamaOpts.ModelName == "" {
+			return nil, fmt.Errorf("Ollama model requires BaseURL and ModelName")
+		}
+		return aihelper.NewOllamaModel(ctx, ollamaOpts.BaseURL, ollamaOpts.ModelName)
+	})
+}
+
+// —— 持久化回调工厂函数 ——
+// 以下三个函数将原本硬编码在 common/aihelper 中的持久化逻辑（RabbitMQ 发布、DB 读写）
+// 收敛到 app 装配层，作为回调注入到工厂，实现依赖反转。
+
+// makeSaveFunc 构造消息异步落库回调（通过 RabbitMQ 发布）。
+func makeSaveFunc() aihelper.PersistFunc {
+	return func(msg *model.Message) (*model.Message, error) {
+		data := rabbitmq.GenerateMessageMQParam(msg.SessionID, msg.Content, msg.UserName, msg.IsUser)
+		if err := rabbitmq.RMQMessage.Publish(data); err != nil {
+			return msg, err
+		}
+		return msg, nil
+	}
+}
+
+// makeHydrateFunc 构造会话历史惰性加载回调（从 MySQL 按 sessionID 查询）。
+func makeHydrateFunc() aihelper.HydrateFunc {
+	return func(ctx context.Context, sessionID string) ([]model.Message, error) {
+		return message.GetMessagesBySessionID(ctx, sessionID)
+	}
+}
+
+// makeFlushFunc 构造批量消息兜底落库回调（直接写 MySQL，不经过 MQ）。
+// 用于淘汰/停机场景下把内存中尚未被 MQ 消费者写入的消息直接持久化。
+//
+// 容错策略：逐条写入，单条失败不中断整批，确保每条消息都有机会落库。
+// 全部尝试完毕后再汇总所有错误返回，避免因中间某条失败导致后续消息被永久跳过。
+func makeFlushFunc() aihelper.FlushFunc {
+	return func(ctx context.Context, messages []*model.Message) error {
+		var errs []error
+		for i, m := range messages {
+			if m.CreatedAt.IsZero() {
+				m.CreatedAt = time.Now()
+			}
+			if _, err := message.CreateMessage(ctx, m); err != nil {
+				errs = append(errs, fmt.Errorf("message[%d/%d] session=%s: %w", i+1, len(messages), m.SessionID, err))
+			}
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("flush %d/%d messages failed: %v", len(errs), len(messages), errs)
+		}
+		return nil
+	}
 }
